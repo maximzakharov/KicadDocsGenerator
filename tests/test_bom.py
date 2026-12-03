@@ -8,6 +8,8 @@ import csv
 
 import pytest
 
+import pcbnew  # the mock installed by conftest.py
+
 pd = pytest.importorskip("pandas")
 
 
@@ -179,6 +181,42 @@ def test_excluded_from_bom_not_in_bom(make_process_manager, tmp_path):
     )
     pm.generate_positions(str(tmp_path))
     assert [b["Designator"] for b in pm.bom] == ["R1"]
+
+
+@pytest.mark.parametrize(
+    "dnp_spec",
+    [{"attributes": pcbnew.FP_DNP}, {"dnp": True}],
+    ids=["attribute", "method"],
+)
+def test_dnp_not_in_bom_or_positions(
+    make_process_manager, tmp_path, dnp_spec
+):
+    part = {"Mfr_Part_Number": "RC0603", "Unit price": "0.5"}
+    pm = make_process_manager(
+        footprints=[
+            dict(reference="R1", fields=part),
+            dict(reference="R13", fields=part, **dnp_spec),
+        ]
+    )
+    pm.generate_positions(str(tmp_path))
+
+    assert len(pm.bom) == 1
+    assert pm.bom[0]["Designator"] == "R1"
+    assert pm.bom[0]["Quantity"] == 1
+    with open(tmp_path / "positions.csv", newline="", encoding="utf-8") as f:
+        position_rows = list(csv.DictReader(f))
+    assert [row["Designator"] for row in position_rows] == ["R1"]
+
+    pm.generate_bom(str(tmp_path), "proj")
+    rows = read_csv_rows(tmp_path, "proj")
+    assert len(rows) == 1
+    assert rows[0]["Designator"] == "R1"
+    assert int(rows[0]["Quantity"]) == 1
+    assert float(rows[0]["Total price"]) == pytest.approx(0.5)
+
+    df = pd.read_excel(tmp_path / "Bill of Materials-proj.xlsx", sheet_name="BOM")
+    assert list(df["Designator"]) == ["R1"]
+    assert list(df["Quantity"]) == [1]
 
 
 def test_positions_file_only_contains_bom_designators(make_process_manager, tmp_path):

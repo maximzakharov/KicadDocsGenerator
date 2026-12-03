@@ -59,6 +59,7 @@ class _PcbnewMock(types.ModuleType):
     Eco2_User = 46
     FP_EXCLUDE_FROM_POS_FILES = 1
     FP_EXCLUDE_FROM_BOM = 2
+    FP_DNP = 4
     PCBNEW_LAYER_ID_START = 0
     PCB_LAYER_ID_COUNT = 32
 
@@ -164,6 +165,7 @@ class FakeFootprint:
         orientation_raw=None,
         fields=None,
         strict_fields=False,
+        dnp=False,
     ):
         self._reference = reference
         self._value = value
@@ -172,6 +174,7 @@ class FakeFootprint:
         self._attributes = attributes
         self._position = tuple(position)
         self._fields = dict(fields or {})
+        self._dnp = dnp
         if orientation_raw is not None:
             self._orientation = orientation_raw
         else:
@@ -191,6 +194,9 @@ class FakeFootprint:
 
     def GetAttributes(self):
         return self._attributes
+
+    def IsDNP(self):
+        return self._dnp
 
     def GetPosition(self):
         return self._position

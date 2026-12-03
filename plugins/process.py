@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 from collections import defaultdict
+from datetime import datetime
 
 import pandas as pd
 
@@ -198,7 +199,10 @@ class ProcessManager:
                     }
                 )
 
-            if not footprint.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM:
+            excluded_from_bom = (
+                footprint.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM
+            )
+            if not excluded_from_bom and not self._is_dnp(footprint):
                 # append unique ID if we are dealing with duplicate bom designator
                 unique_id = ""
                 if bom_designators[footprint.GetReference()] > 1:
@@ -371,35 +375,66 @@ class ProcessManager:
         return out[0]
 
     def get_stackup_info(self, board_file):
-        keys = ["Layer", "Name", "Material", "Thickness", "Color"]
+        keys = [
+            "Layer",
+            "Name",
+            "Type",
+            "Material",
+            "Thickness",
+            "Color",
+            "Dielectric Constant",
+            "Loss Tangent",
+        ]
         layers = []
         with open(board_file, "rb") as f:
             data = f.read()
 
-            sexp = self.parse_sexp(data.decode("utf-8"))
-            stackup = ""
-            for e in sexp:
-                if e[0] == "setup":
-                    stackup = e[1]
-                    break
+        sexp = self.parse_sexp(data.decode("utf-8"))
+        setup = next(
+            (
+                entry
+                for entry in sexp
+                if isinstance(entry, list) and entry and entry[0] == "setup"
+            ),
+            [],
+        )
+        stackup = next(
+            (
+                entry
+                for entry in setup[1:]
+                if isinstance(entry, list) and entry and entry[0] == "stackup"
+            ),
+            [],
+        )
 
-            count = 0
+        for layer in stackup[1:]:
+            if not isinstance(layer, list) or not layer or layer[0] != "layer":
+                continue
 
-            for layer in stackup:
-                if isinstance(layer, list) and layer[0] == "layer":
-                    count += 1
-                    layer_dict = dict.fromkeys(keys)
-                    layer_dict["Layer"] = count
-                    for properties in layer[1:]:
-                        if properties[0] == "type":
-                            layer_dict["Name"] = properties[1]
-                        if properties[0] == "color":
-                            layer_dict["Color"] = properties[1]
-                        if properties[0] == "thickness":
-                            layer_dict["Thickness"] = properties[1]
-                        if properties[0] == "material":
-                            layer_dict["Material"] = properties[1]
-                    layers.append(layer_dict)
+            layer_dict = dict.fromkeys(keys)
+            layer_dict["Layer"] = len(layers) + 1
+            if len(layer) > 1 and isinstance(layer[1], str):
+                layer_dict["Name"] = layer[1]
+
+            for properties in layer[1:]:
+                if not isinstance(properties, list) or len(properties) < 2:
+                    continue
+                key, value = properties[:2]
+                if key == "name":
+                    layer_dict["Name"] = value
+                elif key == "type":
+                    layer_dict["Type"] = value
+                elif key == "color":
+                    layer_dict["Color"] = value
+                elif key == "thickness":
+                    layer_dict["Thickness"] = value
+                elif key == "material":
+                    layer_dict["Material"] = value
+                elif key == "epsilon_r":
+                    layer_dict["Dielectric Constant"] = value
+                elif key == "loss_tangent":
+                    layer_dict["Loss Tangent"] = value
+            layers.append(layer_dict)
 
         return layers
 
@@ -420,28 +455,311 @@ class ProcessManager:
         logging.info("Generating stackup info...")
         name = os.path.join(temp_dir, project_name)
         stack = self.get_stackup_info(board_file)
-        if stack is None or len(stack) < 1:
+        if not stack:
             raise RuntimeError("Configure the PCB stack.")
 
-        writer = pd.ExcelWriter(name + ".xlsx")
-        fmt = writer.book.add_format({"font_name": "Calibri", "font_size": "18"})
-        df1 = pd.DataFrame(stack)
-        df1.to_excel(
-            writer,
-            sheet_name="Stackup",
-            index=False,
-            na_rep=" ",
-        )
-        sheet = writer.sheets["Stackup"]
-        for column in df1:
-            # astype first, then fillna: pandas >= 3 keeps NaN through
-            # astype(str) and fillna("") on float columns warns
-            widths = df1[column].astype(str).fillna("").str.len().max()
-            column_width = max(0 if pd.isna(widths) else int(widths), len(column))
-            col_idx = df1.columns.get_loc(column)
-            sheet.set_column(col_idx, col_idx, column_width * 1.5, fmt)
+        headers = [
+            "Layer",
+            "Name",
+            "Stack up",
+            "Type",
+            "Description",
+            "Base Thickness (mm)",
+            "Dielectric Constant (εr)",
+            "Loss Tangent",
+        ]
+        header_row = 6
+        data_start_row = header_row + 1
+        total_row = data_start_row + len(stack)
+        source_file = os.path.basename(board_file)
+        revision = self.get_revision(board_file) or "—"
 
-        writer.close()
+        with pd.ExcelWriter(name + ".xlsx", engine="xlsxwriter") as writer:
+            workbook = writer.book
+            workbook.set_calc_mode("auto")
+            workbook.set_properties(
+                {
+                    "title": f"Board Stackup Report - {project_name}",
+                    "subject": "PCB layer stack and material specification",
+                    "author": "KicadDocsGenerator",
+                    "comments": f"Generated from {source_file}",
+                }
+            )
+            sheet = workbook.add_worksheet("Stackup")
+            writer.sheets["Stackup"] = sheet
+            sheet.hide_gridlines(2)
+            sheet.set_zoom(90)
+            sheet.set_column("A:A", 8)
+            sheet.set_column("B:B", 18)
+            sheet.set_column("C:C", 38)
+            sheet.set_column("D:D", 22)
+            sheet.set_column("E:E", 20)
+            sheet.set_column("F:F", 20)
+            sheet.set_column("G:G", 24)
+            sheet.set_column("H:H", 18)
+
+            title_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 20,
+                    "bold": True,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#17365D",
+                    "align": "left",
+                    "valign": "vcenter",
+                }
+            )
+            subtitle_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 10,
+                    "font_color": "#D9EAF7",
+                    "bg_color": "#17365D",
+                    "align": "left",
+                    "valign": "vcenter",
+                }
+            )
+            label_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 10,
+                    "bold": True,
+                    "font_color": "#17365D",
+                    "valign": "vcenter",
+                }
+            )
+            value_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 10,
+                    "font_color": "#404040",
+                    "bottom": 1,
+                    "bottom_color": "#D9E2F3",
+                    "valign": "vcenter",
+                }
+            )
+            header_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 10,
+                    "bold": True,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#2F75B5",
+                    "border": 1,
+                    "border_color": "#D9E2F3",
+                    "align": "center",
+                    "valign": "vcenter",
+                    "text_wrap": True,
+                }
+            )
+            total_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 11,
+                    "bold": True,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#17365D",
+                    "border": 1,
+                    "border_color": "#17365D",
+                    "align": "right",
+                    "valign": "vcenter",
+                }
+            )
+            total_number_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 11,
+                    "bold": True,
+                    "font_color": "#FFFFFF",
+                    "bg_color": "#17365D",
+                    "border": 1,
+                    "border_color": "#17365D",
+                    "align": "center",
+                    "valign": "vcenter",
+                    "num_format": '0.000 "mm"',
+                }
+            )
+            note_format = workbook.add_format(
+                {
+                    "font_name": "Arial",
+                    "font_size": 9,
+                    "italic": True,
+                    "font_color": "#666666",
+                    "text_wrap": True,
+                    "valign": "top",
+                }
+            )
+
+            sheet.merge_range("A1:H1", "BOARD STACKUP REPORT", title_format)
+            sheet.merge_range(
+                "A2:H2", "Layer stack and material specification", subtitle_format
+            )
+            sheet.set_row(0, 32)
+            sheet.set_row(1, 20)
+            sheet.write("A4", "Project", label_format)
+            sheet.merge_range("B4:D4", project_name, value_format)
+            sheet.write("E4", "Revision", label_format)
+            sheet.merge_range("F4:H4", revision, value_format)
+            sheet.write("A5", "Source", label_format)
+            sheet.merge_range("B5:D5", source_file, value_format)
+            sheet.write("E5", "Generated", label_format)
+            sheet.merge_range(
+                "F5:H5", datetime.now().strftime("%Y-%m-%d %H:%M"), value_format
+            )
+            sheet.set_row(3, 22)
+            sheet.set_row(4, 22)
+
+            for column, header in enumerate(headers):
+                sheet.write(header_row, column, header, header_format)
+            sheet.set_row(header_row, 34)
+
+            row_colors = {
+                "copper": "#FCE4D6",
+                "core": "#E2F0D9",
+                "prepreg": "#FFF2CC",
+                "mask": "#E4DFEC",
+                "silk": "#DDEBF7",
+                "paste": "#E7E6E6",
+                "other": "#FFFFFF",
+            }
+            graphic_colors = {
+                "copper": "#D6B656",
+                "core": "#A9D18E",
+                "prepreg": "#FFE699",
+                "mask": "#00B050",
+                "silk": "#FFFFFF",
+                "paste": "#D9D9D9",
+                "other": "#F2F2F2",
+            }
+            row_heights = {
+                "copper": 18,
+                "core": 26,
+                "prepreg": 24,
+                "mask": 16,
+                "silk": 16,
+                "paste": 16,
+                "other": 23,
+            }
+            row_formats = {}
+            for category, color in row_colors.items():
+                common = {
+                    "font_name": "Arial",
+                    "font_size": 10,
+                    "font_color": "#262626",
+                    "bg_color": color,
+                    "border": 1,
+                    "border_color": "#B4C6E7",
+                    "valign": "vcenter",
+                }
+                graphic_format = {
+                    "bg_color": graphic_colors[category],
+                    "left": 2,
+                    "right": 2,
+                    "top": 2 if category == "copper" else 1,
+                    "bottom": 2 if category == "copper" else 1,
+                    "border_color": "#7F6000",
+                }
+                row_formats[category] = {
+                    "text": workbook.add_format(common),
+                    "center": workbook.add_format({**common, "align": "center"}),
+                    "number": workbook.add_format(
+                        {**common, "align": "center", "num_format": "0.000###"}
+                    ),
+                    "stackup": workbook.add_format(graphic_format),
+                }
+
+            display_types = {
+                "copper": "Foil",
+                "core": "Core",
+                "prepreg": "PREPREG",
+                "mask": "SolderMask",
+            }
+            copper_layer_number = 0
+            for index, layer in enumerate(stack):
+                row = data_start_row + index
+                layer_type = (layer["Type"] or "").lower()
+                if "copper" in layer_type:
+                    category = "copper"
+                elif "prepreg" in layer_type:
+                    category = "prepreg"
+                elif "core" in layer_type:
+                    category = "core"
+                elif "mask" in layer_type:
+                    category = "mask"
+                elif "silk" in layer_type:
+                    category = "silk"
+                elif "paste" in layer_type:
+                    category = "paste"
+                else:
+                    category = "other"
+                formats = row_formats[category]
+                material = layer["Material"]
+                if not material and category == "copper":
+                    material = "Copper"
+                if category == "copper":
+                    copper_layer_number += 1
+                    layer_number = copper_layer_number
+                else:
+                    layer_number = None
+                values = [
+                    layer_number,
+                    layer["Name"] or "—",
+                    None,
+                    display_types.get(category, layer["Type"] or "—"),
+                    material or "—",
+                    layer["Thickness"],
+                    layer["Dielectric Constant"],
+                    layer["Loss Tangent"],
+                ]
+                for column, value in enumerate(values):
+                    if column == 2:
+                        cell_format = formats["stackup"]
+                    elif column in (0, 1):
+                        cell_format = formats["center"]
+                    elif column >= 5:
+                        cell_format = formats["number"]
+                    else:
+                        cell_format = formats["text"]
+                    sheet.write(row, column, value, cell_format)
+                sheet.set_row(row, row_heights[category])
+
+            total_thickness = sum(layer["Thickness"] or 0 for layer in stack)
+            first_data_excel_row = data_start_row + 1
+            last_data_excel_row = data_start_row + len(stack)
+            sheet.merge_range(
+                total_row, 0, total_row, 4, "Total thickness", total_format
+            )
+            sheet.write_formula(
+                total_row,
+                5,
+                f"=SUM(F{first_data_excel_row}:F{last_data_excel_row})",
+                total_number_format,
+                total_thickness,
+            )
+            sheet.merge_range(total_row, 6, total_row, 7, "", total_format)
+            sheet.set_row(total_row, 25)
+
+            note_row = total_row + 2
+            note = (
+                f"Source: {source_file}. Values are read from the KiCad board stackup; "
+                "blank fields were not specified. Total thickness includes only layers "
+                "with a specified thickness. The stack-up drawing is schematic and "
+                "not to scale."
+            )
+            sheet.merge_range(note_row, 0, note_row, 6, note, note_format)
+            sheet.set_row(note_row, 32)
+
+            sheet.autofilter(header_row, 0, total_row - 1, len(headers) - 1)
+            sheet.freeze_panes(data_start_row, 0)
+            sheet.set_landscape()
+            sheet.set_paper(9)
+            sheet.fit_to_pages(1, 1)
+            sheet.center_horizontally()
+            sheet.set_margins(0.3, 0.3, 0.5, 0.5)
+            sheet.repeat_rows(header_row)
+            sheet.set_footer("&LKicadDocsGenerator&CPage &P of &N&RKiCad")
+            sheet.print_area(0, 0, note_row, len(headers) - 1)
+
         logging.info("Stackup info generation completed.")
 
     def generate_archive(self, temp_dir, temp_file, project_name):
@@ -451,6 +769,15 @@ class ProcessManager:
         temp_file = shutil.move(temp_file, temp_dir)
         logging.info("Archive generation completed.")
         return temp_file
+
+    @staticmethod
+    def _is_dnp(footprint):
+        """Return whether a footprint is marked as do-not-populate."""
+        dnp_flag = getattr(pcbnew, "FP_DNP", 0)
+        if dnp_flag and footprint.GetAttributes() & dnp_flag:
+            return True
+        is_dnp = getattr(footprint, "IsDNP", None)
+        return bool(is_dnp()) if callable(is_dnp) else False
 
     @staticmethod
     def _get_first_field_text(footprint, keys, fallback_keys=()):
